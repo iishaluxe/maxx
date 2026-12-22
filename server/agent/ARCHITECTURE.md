@@ -40,9 +40,8 @@ server/worker/index.ts (Core VM Worker Daemon — `pnpm worker` / `pnpm worker:s
 - `server/agent/registry.ts` — capability definitions (with static `riskTier`) and execution target metadata
 - `server/agent/ownerAlerts.ts` — owner-only alert helper
 
-## Known Remaining Work (Phase 4+)
+## Known Remaining Work (Phase 5+)
 
-- Interactive `TaskInspector.tsx` controls (Run/Pause/Resume/Approve/Reject/Cancel) + live event stream (SSE/polling) + artifact download links.
-- Pre-bake an E2B sandbox template with Playwright/Chromium installed (`E2B_TEMPLATE`) and implement `process.stop`, `artifact.pack`, and `secret.inject`.
+- Pre-bake an E2B sandbox template with Playwright/Chromium installed (`E2B_TEMPLATE`) and implement `secret.inject`.
 - Replace placeholder pricing/latency/reliability profiles in `server/agent/intelligenceRouting.ts` with verified figures.
 - Add an end-to-end eval harness against real sandboxes.

@@ -60,6 +60,34 @@ const capabilityToolSchemas = {
       additionalProperties: false,
     },
   },
+  process_stop: {
+    capability: "process.stop" as CapabilityName,
+    description: "Stop a running process by numeric PID inside the sandbox (approval-gated).",
+    schema: z.object({ pid: z.number().int().positive() }),
+    jsonSchema: {
+      type: "object",
+      properties: { pid: { type: "integer", minimum: 1, description: "Process ID to terminate." } },
+      required: ["pid"],
+      additionalProperties: false,
+    },
+  },
+  artifact_pack: {
+    capability: "artifact.pack" as CapabilityName,
+    description: "Archive a file or directory from the sandbox as a tar.gz artifact with SHA-256 checksum.",
+    schema: z.object({
+      path: z.string().min(1),
+      name: z.string().min(1).max(160).optional(),
+    }),
+    jsonSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute file or directory path inside the sandbox." },
+        name: { type: "string", description: "Optional archive filename (without path separators)." },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+  },
   package_install: {
     capability: "package.install" as CapabilityName,
     description: "Install dependencies/packages inside the sandbox (approval-gated).",
