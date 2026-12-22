@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   appendExecutionEvent,
   cancelAllActiveTasks,
+  clearTaskWorkspaceRef,
   createAgentArtifact,
   createAgentTask,
   createCheckpoint,
@@ -12,12 +13,14 @@ import {
   decideTaskApproval,
   getAgentTask,
   getAgentTaskDetail,
+  getTaskWorkspaceRef,
   hasApprovedApprovalForCapability,
   listActiveAgentTasks,
   listAgentTasks,
   listPendingApprovals,
   replaceAgentPlan,
   requestTaskCancellation,
+  setTaskWorkspaceRef,
   updateTaskStatus,
   updateTaskUsage,
 } from "../db";
@@ -36,7 +39,11 @@ import { storagePut } from "../storage";
 const targetSchema = z.enum(["auto", "cloud_sandbox", "persistent_workspace", "local_bridge"]);
 const activeStatusSchema = z.enum(["draft", "planning", "queued", "executing", "waiting_approval", "verifying", "recovering", "completed", "blocked", "failed", "cancelled"]);
 
-const e2bAdapter = new E2BCloudSandboxAdapter();
+const e2bAdapter = new E2BCloudSandboxAdapter({
+  getWorkspaceRef: getTaskWorkspaceRef,
+  setWorkspaceRef: setTaskWorkspaceRef,
+  clearWorkspaceRef: clearTaskWorkspaceRef,
+});
 const capabilityBroker = new CapabilityBroker(new ExecutionRouter([e2bAdapter]));
 
 const taskInputSchema = z.object({
@@ -138,16 +145,30 @@ export const agentRouter = router({
     }
   }),
 
+  enqueueTask: protectedProcedure.input(z.object({ taskId: z.string().min(1) })).mutation(async ({ ctx, input }) => {
+    const task = await getAgentTask(input.taskId, ctx.user.id);
+    if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task was not found." });
+    if (!["queued", "recovering"].includes(task.status)) {
+      throw new TRPCError({ code: "CONFLICT", message: `Task cannot be queued from status "${task.status}".` });
+    }
+    if (task.cancellationRequested) {
+      throw new TRPCError({ code: "CONFLICT", message: "This task was cancelled." });
+    }
+    await updateTaskStatus({ taskId: task.id, ownerId: ctx.user.id, status: "queued", currentPhase: "Queued for VM worker" });
+    return { outcome: "queued" as const, cycles: 0, message: "Task queued for the VM worker." };
+  }),
+
   runTask: protectedProcedure.input(z.object({ taskId: z.string().min(1) })).mutation(async ({ ctx, input }) => {
     const task = await getAgentTask(input.taskId, ctx.user.id);
     if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task was not found." });
-    // Advisory fast-fail only, so a client gets a quick, clear error
-    // without waiting for the full call -- this check and the actual
-    // write are not atomic together, so it cannot by itself prevent two
-    // concurrent calls from both passing it. runDurableTask's
-    // claimTaskForExecution is the real, atomic guard against that race.
+    // Advisory fast-fail only -- runDurableTask's claimTaskForExecution (or
+    // TaskWorker's claimNextRunnableTask in worker mode) is the atomic guard.
     if (!["queued", "recovering"].includes(task.status)) {
       throw new TRPCError({ code: "CONFLICT", message: `Task cannot be run from status "${task.status}".` });
+    }
+    if (process.env.AGENT_EXECUTION_MODE === "worker") {
+      await updateTaskStatus({ taskId: task.id, ownerId: ctx.user.id, status: "queued", currentPhase: "Queued for VM worker" });
+      return { outcome: "queued" as const, cycles: 0, message: "Task queued for the VM worker." };
     }
     return runDurableTask(task.id, ctx.user.id, capabilityBroker);
   }),

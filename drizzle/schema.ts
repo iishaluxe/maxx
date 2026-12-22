@@ -63,13 +63,21 @@ export const agentTasks = mysqlTable(
     usedBudgetCents: int("usedBudgetCents").default(0).notNull(),
     currentPhase: varchar("currentPhase", { length: 120 }).default("Awaiting plan"),
     workspaceRef: varchar("workspaceRef", { length: 255 }),
+    lockedBy: varchar("lockedBy", { length: 128 }),
+    leaseExpiresAt: timestamp("leaseExpiresAt"),
+    heartbeatAt: timestamp("heartbeatAt"),
+    attemptCount: int("attemptCount").default(0).notNull(),
+    nextRunAt: timestamp("nextRunAt"),
     cancellationRequested: boolean("cancellationRequested").default(false).notNull(),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
     updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
     startedAt: timestamp("startedAt"),
     completedAt: timestamp("completedAt"),
   },
-  table => [index("agent_tasks_owner_created_idx").on(table.ownerId, table.createdAt)]
+  table => [
+    index("agent_tasks_owner_created_idx").on(table.ownerId, table.createdAt),
+    index("agent_tasks_queue_idx").on(table.status, table.leaseExpiresAt, table.updatedAt),
+  ]
 );
 
 export const agentPlanSteps = mysqlTable(

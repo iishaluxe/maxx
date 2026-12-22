@@ -8,6 +8,9 @@ const state = vi.hoisted(() => ({
   fileWrites: [] as Array<{ path: string; data: string }>,
   storagePutCalls: [] as Array<{ key: string; contentType: string }>,
   sandboxCreateOpts: [] as Array<Record<string, unknown>>,
+  sandboxConnectCalls: [] as Array<{ sandboxId: string; opts?: Record<string, unknown> }>,
+  sandboxKillCalls: [] as Array<{ sandboxId: string; opts?: Record<string, unknown> }>,
+  sandboxConnectError: null as Error | null,
   commandResponder: (_command: string): CommandResult => ({ stdout: "", stderr: "", exitCode: 0 }),
   fileReadResponder: (_path: string): Uint8Array => new Uint8Array([1, 2, 3, 4]),
   dataApiCalls: [] as Array<{ apiId: string; query?: Record<string, unknown> }>,
@@ -27,52 +30,49 @@ const state = vi.hoisted(() => ({
   },
 }));
 
-// Fakes the `e2b` SDK entirely -- no real sandbox and no real credential
-// reach the network. `sandboxFor()` still checks that *some* value is
-// present in `E2B_API_KEY` before ever calling the (mocked) `Sandbox.create`,
-// so a fake value is stubbed in below purely to satisfy that check -- it is
-// never used to authenticate anything real.
-// This is a real-execution test of the adapter's own control flow (argument
-// validation, install/server-startup caching, error surfacing, evidence
-// assembly), not a test of Playwright/Chromium actually working inside a
-// live sandbox -- that can only be verified with a real E2B_API_KEY, which
-// CI doesn't have.
+function makeFakeSandbox(sandboxId: string) {
+  return {
+    sandboxId,
+    commands: {
+      run: async (command: string, runOpts?: unknown) => {
+        state.commandCalls.push({ command, opts: runOpts });
+        if (command.startsWith("node ") && command.includes("aegis_browser_client")) {
+          const argsPath = command.trim().split(" ")[2];
+          const write = [...state.fileWrites].reverse().find(w => w.path === argsPath);
+          const args = write ? (JSON.parse(write.data) as { path: string; body?: unknown }) : { path: "", body: undefined };
+          state.browserServerCalls.push({ path: args.path, body: args.body });
+          const responseBody = state.browserServerResponder(args.path, args.body);
+          return { stdout: JSON.stringify(responseBody), stderr: "", exitCode: 0 };
+        }
+        return state.commandResponder(command);
+      },
+    },
+    files: {
+      write: async (path: string, data: string) => {
+        state.fileWrites.push({ path, data });
+      },
+      read: async (path: string) => state.fileReadResponder(path),
+      list: async () => [],
+    },
+    kill: async () => {},
+  };
+}
+
 vi.mock("e2b", () => ({
   Sandbox: {
-    create: async (opts: Record<string, unknown>) => {
+    create: async (templateOrOpts: string | Record<string, unknown>, maybeOpts?: Record<string, unknown>) => {
+      const opts = typeof templateOrOpts === "string" ? (maybeOpts ?? {}) : templateOrOpts;
       state.sandboxCreateOpts.push(opts);
-      return {
-        sandboxId: "fake-sandbox",
-        commands: {
-          run: async (command: string, runOpts?: unknown) => {
-            state.commandCalls.push({ command, opts: runOpts });
-
-            // Client-script calls look like: node <CLIENT_PATH> <argsPath>.
-            // The args file (written just before this command runs) carries
-            // {method, path, body} -- that's where the real request lives,
-            // not in the command string, which never contains anything
-            // derived from a url/selector/value at all.
-            if (command.startsWith("node ") && command.includes("aegis_browser_client")) {
-              const argsPath = command.trim().split(" ")[2];
-              const write = [...state.fileWrites].reverse().find(w => w.path === argsPath);
-              const args = write ? (JSON.parse(write.data) as { path: string; body?: unknown }) : { path: "", body: undefined };
-              state.browserServerCalls.push({ path: args.path, body: args.body });
-              const responseBody = state.browserServerResponder(args.path, args.body);
-              return { stdout: JSON.stringify(responseBody), stderr: "", exitCode: 0 };
-            }
-
-            return state.commandResponder(command);
-          },
-        },
-        files: {
-          write: async (path: string, data: string) => {
-            state.fileWrites.push({ path, data });
-          },
-          read: async (path: string) => state.fileReadResponder(path),
-          list: async () => [],
-        },
-        kill: async () => {},
-      };
+      return makeFakeSandbox("fake-sandbox");
+    },
+    connect: async (sandboxId: string, opts?: Record<string, unknown>) => {
+      state.sandboxConnectCalls.push({ sandboxId, opts });
+      if (state.sandboxConnectError) throw state.sandboxConnectError;
+      return makeFakeSandbox(sandboxId);
+    },
+    kill: async (sandboxId: string, opts?: Record<string, unknown>) => {
+      state.sandboxKillCalls.push({ sandboxId, opts });
+      return true;
     },
   },
 }));
@@ -116,6 +116,9 @@ beforeEach(() => {
   state.fileWrites = [];
   state.storagePutCalls = [];
   state.sandboxCreateOpts = [];
+  state.sandboxConnectCalls = [];
+  state.sandboxKillCalls = [];
+  state.sandboxConnectError = null;
   state.commandResponder = () => ({ stdout: "", stderr: "", exitCode: 0 });
   state.fileReadResponder = () => new Uint8Array([1, 2, 3, 4]);
   state.dataApiCalls = [];
@@ -649,5 +652,92 @@ describe("E2BCloudSandboxAdapter search.query", () => {
 
     expect(obs.outcome).toBe("failed");
     expect(obs.output).toContain("BUILT_IN_FORGE_API_URL is not configured");
+  });
+});
+
+describe("E2BCloudSandboxAdapter persistence & reconnect", () => {
+  it("persists sandboxId on create and reconnects via Sandbox.connect on a fresh adapter instance", async () => {
+    const store = new Map<string, string>();
+    const hooks = {
+      getWorkspaceRef: async (id: string) => store.get(id) ?? null,
+      setWorkspaceRef: async (id: string, sandboxId: string) => { store.set(id, sandboxId); },
+      clearWorkspaceRef: async (id: string) => { store.delete(id); },
+    };
+
+    const adapterA = new E2BCloudSandboxAdapter(hooks);
+    await adapterA.execute({
+      taskId: "task-persist",
+      capability: "shell.exec",
+      target: "cloud_sandbox",
+      action: "Echo",
+      arguments: { command: "echo hi" },
+    });
+    expect(store.get("task-persist")).toBe("fake-sandbox");
+    expect(state.sandboxCreateOpts).toHaveLength(1);
+    expect(state.sandboxConnectCalls).toHaveLength(0);
+
+    const adapterB = new E2BCloudSandboxAdapter(hooks);
+    const obs = await adapterB.execute({
+      taskId: "task-persist",
+      capability: "shell.exec",
+      target: "cloud_sandbox",
+      action: "Echo again",
+      arguments: { command: "echo again" },
+    });
+    expect(obs.outcome).toBe("completed");
+    expect(state.sandboxConnectCalls).toHaveLength(1);
+    expect(state.sandboxConnectCalls[0]?.sandboxId).toBe("fake-sandbox");
+    expect(state.sandboxCreateOpts).toHaveLength(1);
+  });
+
+  it("clears a stale workspaceRef and creates a fresh sandbox when reconnect fails", async () => {
+    const cleared: string[] = [];
+    const saved: Array<[string, string]> = [];
+    state.sandboxConnectError = new Error("sandbox not found");
+
+    const adapter = new E2BCloudSandboxAdapter({
+      getWorkspaceRef: async () => "expired-sandbox",
+      setWorkspaceRef: async (id, sandboxId) => { saved.push([id, sandboxId]); },
+      clearWorkspaceRef: async id => { cleared.push(id); },
+    });
+
+    const obs = await adapter.execute({
+      taskId: "task-stale",
+      capability: "shell.exec",
+      target: "cloud_sandbox",
+      action: "Echo",
+      arguments: { command: "echo ok" },
+    });
+    expect(obs.outcome).toBe("completed");
+    expect(cleared).toEqual(["task-stale"]);
+    expect(saved).toEqual([["task-stale", "fake-sandbox"]]);
+    expect(state.sandboxCreateOpts).toHaveLength(1);
+  });
+
+  it("kills a persisted remote sandbox via Sandbox.kill when no in-memory handle exists", async () => {
+    const cleared: string[] = [];
+    const adapter = new E2BCloudSandboxAdapter({
+      getWorkspaceRef: async () => "remote-sb-123",
+      clearWorkspaceRef: async id => { cleared.push(id); },
+    });
+
+    await adapter.cancel("task-remote");
+    expect(state.sandboxKillCalls).toEqual([
+      { sandboxId: "remote-sb-123", opts: { apiKey: "test-key-for-mocked-adapter" } },
+    ]);
+    expect(cleared).toEqual(["task-remote"]);
+  });
+
+  it("reuses a healthy browser server on a reconnected sandbox without reinstalling Playwright", async () => {
+    const adapter = new E2BCloudSandboxAdapter({
+      getWorkspaceRef: async () => "warm-browser-sb",
+    });
+
+    const obs = await adapter.execute(baseRequest({ taskId: "task-warm" }));
+    expect(obs.outcome).toBe("completed");
+    expect(state.sandboxConnectCalls).toHaveLength(1);
+    expect(state.commandCalls.some(c => c.command.includes("playwright install"))).toBe(false);
+    expect(state.browserServerCalls.some(c => c.path === "/health")).toBe(true);
+    expect(state.browserServerCalls.some(c => c.path === "/navigate")).toBe(true);
   });
 });
