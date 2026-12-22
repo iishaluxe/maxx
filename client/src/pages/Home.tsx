@@ -34,7 +34,10 @@ export default function Home() {
   const [budget, setBudget] = useState(500);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const utils = trpc.useUtils();
-  const overview = trpc.agent.overview.useQuery(undefined, { retry: false });
+  const overview = trpc.agent.overview.useQuery(undefined, {
+    retry: false,
+    refetchInterval: query => ((query.state.data?.activeCount ?? 0) > 0 ? 4000 : false),
+  });
   const models = trpc.agent.models.useQuery(undefined, { retry: false });
   const [modelId, setModelId] = useState("");
   const createTask = trpc.agent.create.useMutation();

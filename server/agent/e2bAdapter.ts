@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import nodePath from "node:path";
 import { Sandbox } from "e2b";
 import { storagePut } from "../storage";
 import { callDataApi } from "../_core/dataApi";
@@ -753,8 +754,59 @@ export class E2BCloudSandboxAdapter implements ExecutionAdapter {
           evidence = [...evidence, ...searchResult.evidence];
           break;
         }
-        case "process.stop":
-        case "artifact.pack":
+        case "process.stop": {
+          const rawPid = request.arguments.pid;
+          if (typeof rawPid !== "number" || !Number.isInteger(rawPid) || rawPid <= 0) {
+            throw new Error("A positive integer pid is required for process.stop.");
+          }
+          const result = await sandbox.commands.run(`kill -TERM ${rawPid}`, { timeoutMs: 15_000 });
+          output = commandOutput(result) || `Sent SIGTERM to PID ${rawPid}.`;
+          evidence = [...evidence, { kind: "pid", value: String(rawPid) }, { kind: "exit_code", value: String(result.exitCode) }];
+          return {
+            outcome: result.exitCode === 0 ? "completed" : "failed",
+            output,
+            evidence,
+            adapterId: this.id,
+            startedAt,
+            completedAt: new Date(),
+          };
+        }
+        case "artifact.pack": {
+          const targetPath = requireString(request.arguments, "path").trim();
+          const rawName = typeof request.arguments.name === "string" && request.arguments.name.trim()
+            ? nodePath.posix.basename(request.arguments.name.trim()).replace(/[^a-zA-Z0-9._-]/g, "_")
+            : `${nodePath.posix.basename(targetPath) || "artifact"}.tar.gz`;
+          const archiveName = rawName.endsWith(".tar.gz") ? rawName : `${rawName}.tar.gz`;
+          const archiveTmp = `/tmp/aegis-artifact-${randomUUID()}.tar.gz`;
+          const parentDir = nodePath.posix.dirname(targetPath) || "/";
+          const entryName = nodePath.posix.basename(targetPath) || ".";
+          const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+          const tarResult = await sandbox.commands.run(
+            `tar -czf ${quote(archiveTmp)} -C ${quote(parentDir)} ${quote(entryName)}`,
+            { timeoutMs: 60_000 },
+          );
+          if (tarResult.exitCode !== 0) {
+            throw new Error(`Could not archive ${targetPath}: ${commandOutput(tarResult) || `exit code ${tarResult.exitCode}`}`);
+          }
+
+          const bytes = await sandbox.files.read(archiveTmp, { format: "bytes" });
+          const buffer = Buffer.from(bytes);
+          const checksum = createHash("sha256").update(buffer).digest("hex");
+          const storageKey = `agent-computer/${request.taskId}/artifacts/${randomUUID()}-${archiveName}`;
+          const stored = await storagePut(storageKey, buffer, "application/gzip");
+          await sandbox.commands.run(`rm -f ${quote(archiveTmp)}`, { timeoutMs: 10_000 }).catch(() => undefined);
+
+          output = `Packed ${targetPath} (${buffer.length} bytes) as ${archiveName}.`;
+          evidence = [
+            ...evidence,
+            { kind: "source_path", value: targetPath },
+            { kind: "artifact_key", value: stored.key },
+            { kind: "artifact_url", value: stored.url },
+            { kind: "checksum", value: checksum },
+          ];
+          break;
+        }
         case "secret.inject":
           throw new Error(`${request.capability} is not yet implemented by the E2B adapter.`);
         default:

@@ -475,8 +475,8 @@ export async function canAccessStorageKey(input: {
     .limit(1);
   if (artifactRows.length > 0) return true;
 
-  // Browser evidence screenshots are stored at agent-computer/<taskId>/browser-evidence/<file>.
-  const match = input.key.match(/^agent-computer\/([^/]+)\/browser-evidence\//);
+  // Task-scoped evidence and packed artifacts are stored under agent-computer/<taskId>/(browser-evidence|artifacts)/.
+  const match = input.key.match(/^agent-computer\/([^/]+)\/(?:browser-evidence|artifacts)\//);
   if (match?.[1]) {
     const task = await getAgentTask(match[1], input.userId);
     return Boolean(task);

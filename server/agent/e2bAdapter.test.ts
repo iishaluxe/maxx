@@ -741,3 +741,53 @@ describe("E2BCloudSandboxAdapter persistence & reconnect", () => {
     expect(state.browserServerCalls.some(c => c.path === "/navigate")).toBe(true);
   });
 });
+
+describe("E2BCloudSandboxAdapter process.stop & artifact.pack", () => {
+  it("rejects non-integer or non-positive PIDs for process.stop", async () => {
+    const adapter = new E2BCloudSandboxAdapter();
+    const obs = await adapter.execute({
+      taskId: "task-pid-bad",
+      capability: "process.stop",
+      target: "cloud_sandbox",
+      action: "Stop process",
+      arguments: { pid: "123; rm -rf /" },
+    });
+    expect(obs.outcome).toBe("failed");
+    expect(obs.output).toContain("positive integer pid");
+    expect(state.commandCalls).toHaveLength(0);
+  });
+
+  it("sends SIGTERM to a valid numeric PID for process.stop", async () => {
+    const adapter = new E2BCloudSandboxAdapter();
+    const obs = await adapter.execute({
+      taskId: "task-pid-ok",
+      capability: "process.stop",
+      target: "cloud_sandbox",
+      action: "Stop process",
+      arguments: { pid: 4321 },
+    });
+    expect(obs.outcome).toBe("completed");
+    expect(state.commandCalls[0]?.command).toBe("kill -TERM 4321");
+    expect(obs.evidence).toContainEqual({ kind: "pid", value: "4321" });
+  });
+
+  it("archives a sandbox path, uploads via storagePut, and records SHA-256 evidence", async () => {
+    state.fileReadResponder = () => new Uint8Array([10, 20, 30, 40]);
+    const adapter = new E2BCloudSandboxAdapter();
+    const obs = await adapter.execute({
+      taskId: "task-pack",
+      capability: "artifact.pack",
+      target: "cloud_sandbox",
+      action: "Pack dist",
+      arguments: { path: "/workspace/dist", name: "bundle" },
+    });
+    expect(obs.outcome).toBe("completed");
+    expect(state.commandCalls[0]?.command).toContain("tar -czf");
+    expect(state.commandCalls[0]?.command).toContain("'/workspace'");
+    expect(state.commandCalls[0]?.command).toContain("'dist'");
+    expect(state.storagePutCalls).toHaveLength(1);
+    expect(state.storagePutCalls[0]?.contentType).toBe("application/gzip");
+    expect(obs.evidence.some(item => item.kind === "artifact_url")).toBe(true);
+    expect(obs.evidence.some(item => item.kind === "checksum" && item.value.length === 64)).toBe(true);
+  });
+});
