@@ -29,6 +29,7 @@ export type AgentLoopOptions = {
   planner: AgentPlanner;
   recovery?: AgentRecovery;
   maxCycles?: number;
+  abortSignal?: AbortSignal;
 };
 
 export type AgentLoopResult = {
@@ -60,11 +61,14 @@ export class AgentLoop {
     while (cycles < maxCycles) {
       let state = this.runtime.getState();
 
-      if (state.cancellationRequested) {
-        this.runtime.cancel("Cancellation requested.");
+      if (this.options.abortSignal?.aborted || state.cancellationRequested) {
+        const reason = this.options.abortSignal?.aborted
+          ? "Execution aborted by worker signal."
+          : "Cancellation requested.";
+        this.runtime.cancel(reason);
         await this.runtime.persistLatestEvent();
         await this.runtime.persistCheckpoint();
-        return { status: "cancelled", cycles };
+        return { status: "cancelled", cycles, reason };
       }
 
       if (["completed", "blocked", "failed", "cancelled"].includes(state.status)) {

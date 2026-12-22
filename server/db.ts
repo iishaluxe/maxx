@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
 import {
@@ -154,6 +154,7 @@ export async function updateTaskStatus(input: {
 }) {
   const db = await requireDb();
   const finished = ["completed", "failed", "cancelled"].includes(input.status);
+  const releasingLease = input.status !== "executing";
   await db
     .update(agentTasks)
     .set({
@@ -162,6 +163,7 @@ export async function updateTaskStatus(input: {
       ...(input.modelId ? { modelId: input.modelId } : {}),
       ...(typeof input.usedTokens === "number" ? { usedTokens: input.usedTokens } : {}),
       ...(input.status === "executing" ? { startedAt: new Date() } : {}),
+      ...(releasingLease ? { lockedBy: null, leaseExpiresAt: null, heartbeatAt: null } : {}),
       ...(finished ? { completedAt: new Date() } : {}),
     })
     .where(and(eq(agentTasks.id, input.taskId), eq(agentTasks.ownerId, input.ownerId)));
@@ -169,28 +171,172 @@ export async function updateTaskStatus(input: {
 
 // Atomically claims a task for execution: the status-eligibility check and
 // the write happen in one guarded UPDATE, so two concurrent callers (a
-// double-click, two open tabs, a client retry racing the original call)
-// can't both read "queued" and both proceed. Only the caller whose UPDATE
-// actually matched a row -- affectedRows > 0 -- won the claim; the other
-// sees 0 rows affected and must not start execution. This replaces the
-// read-then-branch status checks that used to sit in runTask's router
-// mutation and at the top of runDurableTask, neither of which closed the
-// race since a status read and a later write are never atomic together.
+// double-click, two open tabs, a client retry racing the original call, or
+// two workers polling the queue) can't both proceed. Only the caller whose
+// UPDATE actually matched a row -- affectedRows > 0 -- won the claim.
 export async function claimTaskForExecution(input: {
   taskId: string;
   ownerId: number;
   eligibleStatuses: AgentTask["status"][];
+  workerId?: string;
+  leaseMs?: number;
 }): Promise<boolean> {
   const db = await requireDb();
+  const now = new Date();
+  const leaseExpiresAt = input.leaseMs ? new Date(now.getTime() + input.leaseMs) : null;
   const [result] = await db
     .update(agentTasks)
-    .set({ status: "executing", currentPhase: "Claimed for execution", startedAt: new Date() })
+    .set({
+      status: "executing",
+      currentPhase: "Claimed for execution",
+      startedAt: now,
+      heartbeatAt: input.workerId ? now : null,
+      lockedBy: input.workerId ?? null,
+      leaseExpiresAt,
+      attemptCount: sql`${agentTasks.attemptCount} + 1`,
+    })
     .where(and(
       eq(agentTasks.id, input.taskId),
       eq(agentTasks.ownerId, input.ownerId),
+      eq(agentTasks.cancellationRequested, false),
       inArray(agentTasks.status, input.eligibleStatuses),
+      or(isNull(agentTasks.leaseExpiresAt), lt(agentTasks.leaseExpiresAt, now)),
     ));
   return result.affectedRows > 0;
+}
+
+export async function claimNextRunnableTask(input: {
+  workerId: string;
+  leaseMs: number;
+  maxAttempts: number;
+}): Promise<{ taskId: string; ownerId: number } | null> {
+  const db = await requireDb();
+  const now = new Date();
+  const leaseExpiresAt = new Date(now.getTime() + input.leaseMs);
+
+  const candidates = await db
+    .select({ id: agentTasks.id, ownerId: agentTasks.ownerId })
+    .from(agentTasks)
+    .where(
+      and(
+        eq(agentTasks.cancellationRequested, false),
+        inArray(agentTasks.executionTarget, ["auto", "cloud_sandbox"]),
+        or(isNull(agentTasks.nextRunAt), lte(agentTasks.nextRunAt, now)),
+        lt(agentTasks.attemptCount, input.maxAttempts),
+        or(
+          and(
+            inArray(agentTasks.status, ["queued", "recovering"]),
+            or(isNull(agentTasks.leaseExpiresAt), lt(agentTasks.leaseExpiresAt, now)),
+          ),
+          and(
+            eq(agentTasks.status, "executing"),
+            lt(agentTasks.leaseExpiresAt, now),
+          ),
+        ),
+      ),
+    )
+    .orderBy(asc(agentTasks.updatedAt))
+    .limit(5);
+
+  for (const candidate of candidates) {
+    const [result] = await db
+      .update(agentTasks)
+      .set({
+        status: "executing",
+        currentPhase: "Claimed by VM worker",
+        startedAt: now,
+        lockedBy: input.workerId,
+        heartbeatAt: now,
+        leaseExpiresAt,
+        attemptCount: sql`${agentTasks.attemptCount} + 1`,
+      })
+      .where(
+        and(
+          eq(agentTasks.id, candidate.id),
+          eq(agentTasks.cancellationRequested, false),
+          lt(agentTasks.attemptCount, input.maxAttempts),
+          or(
+            and(
+              inArray(agentTasks.status, ["queued", "recovering"]),
+              or(isNull(agentTasks.leaseExpiresAt), lt(agentTasks.leaseExpiresAt, now)),
+            ),
+            and(
+              eq(agentTasks.status, "executing"),
+              lt(agentTasks.leaseExpiresAt, now),
+            ),
+          ),
+        ),
+      );
+    if (result.affectedRows > 0) {
+      return { taskId: candidate.id, ownerId: candidate.ownerId };
+    }
+  }
+  return null;
+}
+
+export async function renewTaskLease(input: {
+  taskId: string;
+  workerId: string;
+  leaseMs: number;
+}): Promise<boolean> {
+  const db = await requireDb();
+  const now = new Date();
+  const leaseExpiresAt = new Date(now.getTime() + input.leaseMs);
+  const [result] = await db
+    .update(agentTasks)
+    .set({ heartbeatAt: now, leaseExpiresAt })
+    .where(
+      and(
+        eq(agentTasks.id, input.taskId),
+        eq(agentTasks.lockedBy, input.workerId),
+        eq(agentTasks.status, "executing"),
+        eq(agentTasks.cancellationRequested, false),
+      ),
+    );
+  return result.affectedRows > 0;
+}
+
+export async function releaseTaskLease(input: {
+  taskId: string;
+  workerId: string;
+}): Promise<void> {
+  const db = await requireDb();
+  await db
+    .update(agentTasks)
+    .set({ lockedBy: null, leaseExpiresAt: null, heartbeatAt: null })
+    .where(and(eq(agentTasks.id, input.taskId), eq(agentTasks.lockedBy, input.workerId)));
+}
+
+export async function getTaskWorkspaceRef(taskId: string): Promise<string | null> {
+  const db = await requireDb();
+  const rows = await db
+    .select({ workspaceRef: agentTasks.workspaceRef })
+    .from(agentTasks)
+    .where(eq(agentTasks.id, taskId))
+    .limit(1);
+  return rows[0]?.workspaceRef ?? null;
+}
+
+export async function setTaskWorkspaceRef(taskId: string, workspaceRef: string | null): Promise<void> {
+  const db = await requireDb();
+  await db
+    .update(agentTasks)
+    .set({ workspaceRef })
+    .where(eq(agentTasks.id, taskId));
+}
+
+export async function clearTaskWorkspaceRef(taskId: string): Promise<void> {
+  await setTaskWorkspaceRef(taskId, null);
+}
+
+export async function isTaskCancellationRequested(taskId: string): Promise<boolean> {
+  const db = await requireDb();
+  const rows = await db
+    .select({ cancellationRequested: agentTasks.cancellationRequested })
+    .from(agentTasks)
+    .where(eq(agentTasks.id, taskId))
+    .limit(1);
+  return rows[0]?.cancellationRequested ?? false;
 }
 
 export async function replaceAgentPlan(taskId: string, steps: Omit<AgentPlanStep, "id" | "taskId" | "createdAt" | "updatedAt">[]) {
@@ -225,7 +371,15 @@ export async function requestTaskCancellation(taskId: string, ownerId: number) {
   const db = await requireDb();
   await db
     .update(agentTasks)
-    .set({ cancellationRequested: true, status: "cancelled", currentPhase: "Cancelled by kill switch", completedAt: new Date() })
+    .set({
+      cancellationRequested: true,
+      status: "cancelled",
+      currentPhase: "Cancelled by kill switch",
+      completedAt: new Date(),
+      lockedBy: null,
+      leaseExpiresAt: null,
+      heartbeatAt: null,
+    })
     .where(and(eq(agentTasks.id, taskId), eq(agentTasks.ownerId, ownerId)));
   await appendExecutionEvent({
     taskId,

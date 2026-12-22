@@ -411,11 +411,21 @@ type NavigateResult = {
 
 type InteractResult = { ok: boolean; finalUrl?: string; title?: string; error?: string };
 
+export type E2BAdapterOptions = {
+  getWorkspaceRef?: (taskId: string) => Promise<string | null>;
+  setWorkspaceRef?: (taskId: string, sandboxId: string) => Promise<void>;
+  clearWorkspaceRef?: (taskId: string) => Promise<void>;
+  template?: string;
+};
+
 export class E2BCloudSandboxAdapter implements ExecutionAdapter {
   readonly id = "e2b-cloud-sandbox";
   readonly target = "cloud_sandbox" as const;
   private readonly sandboxes = new Map<string, Sandbox>();
+  private readonly reconnectedSandboxes = new Set<string>();
   private readonly browserRuntimeReady = new Set<string>();
+
+  constructor(private readonly options: E2BAdapterOptions = {}) {}
 
   isConfigured() {
     return Boolean(process.env.E2B_API_KEY);
@@ -426,30 +436,58 @@ export class E2BCloudSandboxAdapter implements ExecutionAdapter {
     if (existing) return existing;
     const apiKey = process.env.E2B_API_KEY;
     if (!apiKey) throw new Error("E2B_API_KEY is not configured.");
-    const sandbox = await Sandbox.create({
+
+    const persistedId = await this.options.getWorkspaceRef?.(taskId);
+    if (persistedId) {
+      try {
+        const reconnected = await Sandbox.connect(persistedId, {
+          apiKey,
+          timeoutMs: DEFAULT_TIMEOUT_MS,
+        });
+        this.sandboxes.set(taskId, reconnected);
+        this.reconnectedSandboxes.add(taskId);
+        return reconnected;
+      } catch {
+        // Persisted sandbox expired or was killed externally; clear the stale ref and create a fresh one.
+        await this.options.clearWorkspaceRef?.(taskId);
+      }
+    }
+
+    const createOpts = {
       apiKey,
       timeoutMs: DEFAULT_TIMEOUT_MS,
       secure: true,
       network: { denyOut: BLOCKED_EGRESS_CIDRS },
       metadata: { aegisTaskId: taskId, runtime: "aegis-computer" },
-    });
+    };
+    const template = this.options.template || process.env.E2B_TEMPLATE;
+    const sandbox = template
+      ? await Sandbox.create(template, createOpts)
+      : await Sandbox.create(createOpts);
     this.sandboxes.set(taskId, sandbox);
+    this.reconnectedSandboxes.delete(taskId);
+    await this.options.setWorkspaceRef?.(taskId, sandbox.sandboxId);
     return sandbox;
   }
 
   // Installs Playwright + a Chromium binary, then starts the persistent
   // browser server, the first time a task calls browser.navigate or
-  // browser.interact. Both steps are real, potentially slow (installing
-  // can take 60-180s on cold start) network/process operations; cached
-  // per taskId so they happen at most once per sandbox lifetime. See
-  // INSTRUCTIONS.md for the operational assumptions this makes about the
-  // sandbox's base image. The server is a background process
-  // (commands.run(..., { background: true })) -- it keeps running after
-  // this call returns, and is killed automatically when the sandbox
-  // itself is killed (see cancel()); no separate process handle needs to
-  // be tracked for cleanup.
+  // browser.interact. On a reconnected sandbox, probes /health first so an
+  // already-running browser server is reused instead of reinstalling.
   private async ensureBrowserRuntime(sandbox: Sandbox, taskId: string) {
     if (this.browserRuntimeReady.has(taskId)) return;
+
+    if (this.reconnectedSandboxes.has(taskId)) {
+      try {
+        const existingHealth = await this.callBrowserServer(sandbox, { method: "GET", path: "/health" });
+        if ((existingHealth as { ok?: boolean }).ok) {
+          this.browserRuntimeReady.add(taskId);
+          return;
+        }
+      } catch {
+        // No live browser server in this sandbox yet; fall through to install and start it.
+      }
+    }
 
     const installResult = await sandbox.commands.run(
       "npm install --no-save --no-audit --no-fund playwright && npx --yes playwright install --with-deps chromium",
@@ -745,12 +783,21 @@ export class E2BCloudSandboxAdapter implements ExecutionAdapter {
 
   async cancel(taskId: string) {
     const sandbox = this.sandboxes.get(taskId);
-    if (!sandbox) return;
     try {
-      await sandbox.kill();
+      if (sandbox) {
+        await sandbox.kill();
+      } else {
+        const persistedId = await this.options.getWorkspaceRef?.(taskId);
+        const apiKey = process.env.E2B_API_KEY;
+        if (persistedId && apiKey) {
+          await Sandbox.kill(persistedId, { apiKey });
+        }
+      }
     } finally {
       this.sandboxes.delete(taskId);
+      this.reconnectedSandboxes.delete(taskId);
       this.browserRuntimeReady.delete(taskId);
+      await this.options.clearWorkspaceRef?.(taskId);
     }
   }
 }

@@ -37,10 +37,16 @@ const DEFAULT_MAX_RECOVERY_ATTEMPTS = 3;
  * passing tests. This function is the new live path; it does not call
  * or depend on taskRunner.ts.
  */
+export type DurableTaskRunOptions = {
+  skipClaim?: boolean;
+  abortSignal?: AbortSignal;
+};
+
 export async function runDurableTask(
   taskId: string,
   ownerId: number,
   broker: CapabilityBroker,
+  options: DurableTaskRunOptions = {},
 ): Promise<DurableTaskRunResult> {
   const detail = await getAgentTaskDetail(taskId, ownerId);
   if (!detail) return { outcome: "no_op", cycles: 0, message: "Task was not found." };
@@ -52,15 +58,17 @@ export async function runDurableTask(
   if (task.executionTarget !== "cloud_sandbox" && task.executionTarget !== "auto") {
     return { outcome: "no_op", cycles: 0, message: "The selected execution target is not yet connected to a production adapter." };
   }
-  const claimed = await claimTaskForExecution({ taskId, ownerId, eligibleStatuses: ["queued", "recovering"] });
-  if (!claimed) {
-    return {
-      outcome: "no_op",
-      cycles: 0,
-      message: task.status === "executing"
-        ? "Task is already executing (possibly in another session) or is stuck from a crashed run -- pause and resume it to reclaim, rather than running it again directly."
-        : `Task is in status "${task.status}" and is not eligible to run.`,
-    };
+  if (!options.skipClaim) {
+    const claimed = await claimTaskForExecution({ taskId, ownerId, eligibleStatuses: ["queued", "recovering"] });
+    if (!claimed) {
+      return {
+        outcome: "no_op",
+        cycles: 0,
+        message: task.status === "executing"
+          ? "Task is already executing (possibly in another session) or is stuck from a crashed run -- pause and resume it to reclaim, rather than running it again directly."
+          : `Task is in status "${task.status}" and is not eligible to run.`,
+      };
+    }
   }
 
   const runtime = new DurableAgentRuntime(
@@ -102,6 +110,7 @@ export async function runDurableTask(
     planner,
     recovery,
     maxCycles: task.maxSteps,
+    abortSignal: options.abortSignal,
   }).run();
 
   let runTokens = getUsedTokens();

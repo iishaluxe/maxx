@@ -76,7 +76,7 @@ export default function Home() {
       // (non-error) toast rather than falling into the block above.
       try {
         const result = await runTask.mutateAsync({ taskId: task.id });
-        if (result.outcome === "completed") toast.success(result.message);
+        if (result.outcome === "completed" || result.outcome === "queued") toast.success(result.message);
         else if (result.outcome === "waiting_approval") toast(result.message);
         else if (result.outcome !== "no_op") toast.warning(result.message);
       } catch (runError) {
