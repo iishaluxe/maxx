@@ -52,4 +52,14 @@ describe("taskIntelligenceGateway", () => {
     });
     expect(["claude-haiku-4-5-20251001", "claude-sonnet-5", "claude-opus-5"]).toContain(result.modelId);
   });
+
+  it("preserves an explicit user-selected modelId instead of overriding it", async () => {
+    const result = await taskIntelligenceGateway.generatePlan({
+      goal: "test goal",
+      executionTarget: "cloud_sandbox",
+      modelId: "custom-model-override",
+      maxSteps: 10,
+    });
+    expect(result.modelId).toBe("custom-model-override");
+  });
 });

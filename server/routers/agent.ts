@@ -12,6 +12,8 @@ import {
   decideTaskApproval,
   getAgentTask,
   getAgentTaskDetail,
+  hasApprovedApprovalForCapability,
+  listActiveAgentTasks,
   listAgentTasks,
   listPendingApprovals,
   replaceAgentPlan,
@@ -28,7 +30,7 @@ import { capabilityRegistry, executionTargets } from "../agent/registry";
 import { runDurableTask } from "../agent/runtime/durableTaskRunner";
 import { taskIntelligenceGateway } from "../agent/intelligenceRouting";
 import { notifyOwner } from "../_core/notification";
-import { protectedProcedure, router } from "../_core/trpc";
+import { adminProcedure, protectedProcedure, router } from "../_core/trpc";
 import { storagePut } from "../storage";
 
 const targetSchema = z.enum(["auto", "cloud_sandbox", "persistent_workspace", "local_bridge"]);
@@ -56,10 +58,12 @@ function ensureTransition(current: TaskStatus, next: TaskStatus) {
 
 export const agentRouter = router({
   overview: protectedProcedure.query(async ({ ctx }) => {
-    const tasks = await listAgentTasks(ctx.user.id);
-    const approvals = await listPendingApprovals(ctx.user.id);
-    const activeCount = tasks.filter(task => ["planning", "queued", "executing", "waiting_approval", "verifying", "recovering"].includes(task.status)).length;
-    return { tasks, approvals, activeCount, capabilities: capabilityRegistry, targets: executionTargets };
+    const [tasks, activeTasks, approvals] = await Promise.all([
+      listAgentTasks(ctx.user.id),
+      listActiveAgentTasks(ctx.user.id),
+      listPendingApprovals(ctx.user.id),
+    ]);
+    return { tasks, approvals, activeCount: activeTasks.length, capabilities: capabilityRegistry, targets: executionTargets };
   }),
 
   models: protectedProcedure.query(async () => getAvailableModels()),
@@ -123,7 +127,7 @@ export const agentRouter = router({
         sourceCapability: "artifact.pack",
         provenanceJson: JSON.stringify({ generatedBy: "model_gateway", modelId: result.modelId, verified: false, taskPhase: "planning" }),
       });
-      await updateTaskStatus({ taskId: task.id, ownerId: ctx.user.id, status: "queued", currentPhase: "Plan ready — waiting for an eligible execution adapter", modelId: result.modelId, usedTokens: result.usedTokens });
+      await updateTaskStatus({ taskId: task.id, ownerId: ctx.user.id, status: "queued", currentPhase: "Plan ready — waiting for an eligible execution adapter", modelId: result.modelId, usedTokens: task.usedTokens + result.usedTokens });
       await appendExecutionEvent({ taskId: task.id, kind: "planner.completed", level: "success", title: "Plan checkpointed", content: "The plan, checkpoint, and provenance-backed plan artifact are ready for controlled execution.", metadata: { modelId: result.modelId, steps: result.plan.steps.length } });
       return { plan: result.plan, modelId: result.modelId };
     } catch (error) {
@@ -204,7 +208,6 @@ export const agentRouter = router({
     action: z.string().min(3).max(240),
     arguments: z.record(z.string(), z.unknown()),
     destructive: z.boolean().default(false),
-    approvalGranted: z.boolean().default(false),
   })).mutation(async ({ ctx, input }) => {
     const task = await getAgentTask(input.taskId, ctx.user.id);
     if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task was not found." });
@@ -219,6 +222,12 @@ export const agentRouter = router({
     if (task.status !== "executing") {
       await updateTaskStatus({ taskId: task.id, ownerId: ctx.user.id, status: "executing", currentPhase: `Executing ${input.capability}` });
     }
+    const approvalGranted = await hasApprovedApprovalForCapability({
+      taskId: task.id,
+      ownerId: ctx.user.id,
+      capability: input.capability,
+      action: input.action,
+    });
     const dispatch = await capabilityBroker.dispatch({
       taskId: task.id,
       target: "cloud_sandbox",
@@ -226,7 +235,7 @@ export const agentRouter = router({
       action: input.action,
       arguments: input.arguments,
       destructive: input.destructive,
-      approvalGranted: input.approvalGranted,
+      approvalGranted,
     });
 
     if (dispatch.kind === "denied") {
@@ -327,11 +336,10 @@ export const agentRouter = router({
   }),
 
   killAll: protectedProcedure.mutation(async ({ ctx }) => {
-    const tasks = await listAgentTasks(ctx.user.id);
-    const active = tasks.filter(task => ["planning", "queued", "executing", "waiting_approval", "verifying", "recovering"].includes(task.status));
+    const active = await listActiveAgentTasks(ctx.user.id);
     await Promise.all(active.map(task => e2bAdapter.cancel(task.id)));
     return { cancelled: await cancelAllActiveTasks(ctx.user.id) };
   }),
 
-  notifyOwner: protectedProcedure.input(z.object({ title: z.string().min(1).max(1200), content: z.string().min(1).max(20_000) })).mutation(async ({ input }) => ({ success: await notifyOwner(input) })),
+  notifyOwner: adminProcedure.input(z.object({ title: z.string().min(1).max(1200), content: z.string().min(1).max(20_000) })).mutation(async ({ input }) => ({ success: await notifyOwner(input) })),
 });

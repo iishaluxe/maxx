@@ -54,14 +54,19 @@ export function createTaskPlanner(context: TaskPlannerContext): {
    *  create a real agentApprovals row when the loop reports "waiting",
    *  since the generic runtime only tracks that pause in its own state. */
   getActiveStep: () => { id: string; title: string; capability: string; risk: string } | null;
+  /** Total LLM tokens consumed by planner, observation, and recovery calls during this run. */
+  getUsedTokens: () => number;
 } {
   let activeStepId: string | null = null;
-  let activeStepInfo: { id: string; title: string; capability: string; risk: string } | null = null;
+  let activeStepInfo: { id: string; title: string; capability: string; risk: string; expectedEvidence: string } | null = null;
+  let usedTokens = 0;
+  const attemptsByStep = new Map<string, number>();
   const observationSummaries: string[] = [];
 
   async function reconcile(previousObservation?: CapabilityObservation) {
     if (!activeStepId || !previousObservation) return;
     const id = activeStepId;
+    const expectedEvidence = activeStepInfo?.expectedEvidence ?? "";
     activeStepId = null;
     activeStepInfo = null;
 
@@ -72,8 +77,9 @@ export function createTaskPlanner(context: TaskPlannerContext): {
           modelId: context.modelId,
           taskGoal: context.goal,
           observation: previousObservation.output,
-          expectedEvidence: "",
+          expectedEvidence,
         });
+        usedTokens += interpretation.usedTokens ?? 0;
         observationSummaries.push(interpretation.value.summary);
       } catch {
         observationSummaries.push(previousObservation.output.slice(0, 500));
@@ -108,6 +114,7 @@ export function createTaskPlanner(context: TaskPlannerContext): {
         step: next,
         priorObservations: observationSummaries,
       });
+      usedTokens += args.usedTokens ?? 0;
     } catch (error) {
       return {
         kind: "failure",
@@ -117,7 +124,13 @@ export function createTaskPlanner(context: TaskPlannerContext): {
 
     await updatePlanStepStatus({ id: next.id, taskId: context.taskId, status: "active" });
     activeStepId = next.id;
-    activeStepInfo = { id: next.id, title: next.title, capability: next.capability, risk: next.risk };
+    activeStepInfo = {
+      id: next.id,
+      title: next.title,
+      capability: next.capability,
+      risk: next.risk,
+      expectedEvidence: next.expectedEvidence,
+    };
 
     return {
       request: {
@@ -134,6 +147,8 @@ export function createTaskPlanner(context: TaskPlannerContext): {
   const recovery: AgentRecovery = async ({ reason }) => {
     if (!activeStepId) return null;
     const stepId = activeStepId;
+    const attempts = (attemptsByStep.get(stepId) ?? 0) + 1;
+    attemptsByStep.set(stepId, attempts);
 
     const detail = await getAgentTaskDetail(context.taskId, context.ownerId);
     const step = detail?.plan.find(p => p.id === stepId);
@@ -146,8 +161,9 @@ export function createTaskPlanner(context: TaskPlannerContext): {
         goal: context.goal,
         failedAction: step.title,
         observation: reason,
-        attempts: 1,
+        attempts,
       });
+      usedTokens += decision.usedTokens ?? 0;
     } catch {
       return null;
     }
@@ -175,6 +191,7 @@ export function createTaskPlanner(context: TaskPlannerContext): {
         step,
         priorObservations: observationSummaries,
       });
+      usedTokens += args.usedTokens ?? 0;
     } catch {
       return null;
     }
@@ -191,5 +208,13 @@ export function createTaskPlanner(context: TaskPlannerContext): {
     };
   };
 
-  return { planner, recovery, getActiveStep: () => activeStepInfo };
+  return {
+    planner,
+    recovery,
+    getActiveStep: () =>
+      activeStepInfo
+        ? { id: activeStepInfo.id, title: activeStepInfo.title, capability: activeStepInfo.capability, risk: activeStepInfo.risk }
+        : null,
+    getUsedTokens: () => usedTokens,
+  };
 }

@@ -1,60 +1,45 @@
-# Agent module map (as of the execution-loop-fix + intelligence archive)
+# Agent Module Map
 
-This file exists so nobody — including me in a future session — has to
-re-derive this by grepping the whole tree again. It answers one question
-per module: is this actually reachable from the running app?
+Single-glance map of what is actually wired into the running app.
 
-## LIVE (imported by the tRPC router or the client)
+## Live Control Plane & Execution Path
 
-- `server/agent/execution.ts` — `CapabilityBroker`, `ExecutionRouter`
-- `server/agent/e2bAdapter.ts` — the only real execution adapter
-- `server/agent/modelGateway.ts` — plan/act/observe/verify LLM calls
-- `server/agent/policy.ts` — the actual trust boundary (approvals, budgets)
-- `server/agent/registry.ts` — capability + execution target definitions
-- `server/agent/taskRunner.ts` — the loop that runs a persisted plan
-- `server/agent/ownerAlerts.ts` — notification helper
-- `server/db.ts`, `server/routers/agent.ts`, `client/src/pages/Home.tsx`
+```text
+client/src/pages/Home.tsx
+  └─ server/routers/agent.ts
+       ├─ generatePlan → taskIntelligenceGateway.generatePlan (server/agent/intelligenceRouting.ts)
+       └─ runTask → runDurableTask (server/agent/runtime/durableTaskRunner.ts)
+            ├─ claimTaskForExecution (server/db.ts)
+            ├─ DurableAgentRuntime + RuntimeExecutor + AgentLoop
+            ├─ createTaskPlanner (server/agent/runtime/taskPlanner.ts)
+            ├─ CapabilityBroker → ExecutionRouter → E2BCloudSandboxAdapter
+            └─ taskIntelligenceGateway.verifyTaskResult / summarizeTask + alertOwner
+```
 
-## TESTED BY THE CORE SUITE, BUT NOT WIRED INTO THE ROUTER
+- `server/agent/execution.ts` — `CapabilityBroker`, `ExecutionRouter`, `containsRawSecret`, `EvidenceItem`
+- `server/agent/e2bAdapter.ts` — E2B cloud-sandbox execution adapter (only production adapter today)
+- `server/agent/modelGateway.ts` — provider-neutral structured LLM calls (`generatePlan`, `selectCapabilityArguments`, `interpretObservation`, `verifyTaskResult`, `decideRecovery`, `summarizeTask`)
+- `server/agent/intelligence/` — `ModelRegistry`, `AdaptiveModelRouter`, `AdaptiveIntelligenceGateway` (promoted out of `_archive/`)
+- `server/agent/intelligenceRouting.ts` — process-wide `taskIntelligenceGateway` singleton; honors explicit `modelId` overrides and routes automatically when `modelId` is omitted
+- `server/agent/policy.ts` — single trust boundary (`classifyRisk`, `maxRiskTier`, `evaluateCapabilityPolicy`, lifecycle transitions, budget check)
+- `server/agent/registry.ts` — capability definitions (with static `riskTier`) and execution target metadata
+- `server/agent/ownerAlerts.ts` — owner-only alert helper
+- `server/agent/runtime/` — `durableTaskRunner.ts`, `taskPlanner.ts`, `agentLoop.ts`, `durableRuntime.ts`, `runtime.ts`, `executor.ts`, `persistence.ts`, `stateMachine.ts`, `checkpoint.ts`, `eventLog.ts`, `verification.ts`, `types.ts`
 
-- `server/agent/orchestrator.ts` — imported directly by `server/agent/agent.test.ts`
-  (`actionFingerprint`, `isStuck`, `nextLoopDirective`). **Do not move this
-  file without also updating `agent.test.ts`** — that import is a live tie,
-  not dead weight, even though the router never calls it.
+## Retained Utility Module (Not Yet Wired Into Runner)
 
-## ARCHIVED (moved, verified safe — zero external references either direction)
+- `server/agent/orchestrator.ts` — pure loop-guard helpers (`actionFingerprint`, `isStuck`, `nextLoopDirective`), unit-tested by `server/agent/agent.test.ts` and kept for reuse in the unified tool-calling loop.
 
-- `server/agent/intelligence/` → **moved to** `server/agent/_archive/intelligence/`
-  (`modelRegistry.ts`, `adaptiveModelRouter.ts`, `modelProfile.ts`,
-  `routingTypes.ts`, `index.ts`, plus its test). This was checked two ways
-  before moving: (1) nothing outside the folder imports from it, (2)
-  every import inside every one of its files is a sibling `"./..."`
-  reference — none reach outside the folder. That combination is what
-  made it safe to relocate with zero import-path edits. It is exactly the
-  model registry + adaptive router from the original roadmap list — fully
-  built and tested, just not called from anywhere yet. This is the
-  natural starting point for step 4 (re-integration).
+## Removed Legacy Clusters
 
-## NOT YET MOVED — genuinely tangled, needs care, not neglect
+- `server/agent/execution/` — unwired parallel execution engine/controller wrappers (removed in Phase 1).
+- `server/agent/autonomousAgent.ts` & `server/agent/planner.ts` — unwired parallel planner/agent wrappers (removed in Phase 1).
+- `server/agent/taskRunner.ts`, `session/`, `context/`, `planning/`, `loop/`, `orchestration/` — removed in prior cleanup commits.
 
-These import from each other in a way that isn't a clean tree:
-`runtime/` → `context/`, `planning/`; `session/` → `context/`, `loop/`,
-`orchestration/`, `planning/`; `orchestration/` → `execution`, `runtime/`;
-`planning/` → `context/`, `loop/`, `orchestration/`, `modelGateway`,
-`registry`; `context/` → `runtime/`. Several of those are circular at
-the folder level. `autonomousAgent.ts` and `planner.ts` both pull in
-from `runtime/` (types and classes, not just type-only in `autonomousAgent.ts`'s
-case), so they move with that cluster, not independently.
+## Known Remaining Work (Phase 2+)
 
-**Why this isn't archived yet:** moving a tangled cluster safely means
-rewriting every cross-reference's relative path in a coordinated way
-across ~70 files, with no automated tooling here to verify each one
-compiles against real types (no network access to install dependencies
-and run `tsc` for real). Doing that blind risks a checked-in, silently
-broken subtree — worse than leaving it visibly in place and documented.
-
-**What happens to it instead:** it gets moved as part of step 4, one
-subsystem at a time, at the exact moment we're already rewriting its
-imports on purpose to wire it into the live runner. Folding "relocate"
-into "re-integrate" is strictly safer than doing a blind move now and a
-rewire later.
+- Move `runDurableTask` out of the tRPC HTTP request into a standalone lease-based worker process and persist E2B `sandboxId` in `agent_tasks.workspaceRef`.
+- Replace the rigid per-step `taskPlanner` translation with a unified tool-calling loop and mutable checklist.
+- Pre-bake an E2B sandbox template with Playwright/Chromium installed and implement `process.stop`, `artifact.pack`, and `secret.inject`.
+- Replace placeholder pricing/latency/reliability profiles in `server/agent/intelligenceRouting.ts` with verified figures.
+- Add live streaming and interactive Pause/Resume/Approve/Cancel controls to `client/src/components/TaskInspector.tsx`.

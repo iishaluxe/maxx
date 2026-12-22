@@ -9,7 +9,7 @@ import {
   updateTaskUsage,
 } from "../../db";
 import { alertOwner } from "../ownerAlerts";
-import { summarizeTask, verifyTaskResult } from "../modelGateway";
+import { taskIntelligenceGateway } from "../intelligenceRouting";
 import { DurableAgentRuntime } from "./durableRuntime";
 import { RuntimeExecutor } from "./executor";
 import { AgentLoop } from "./agentLoop";
@@ -91,7 +91,7 @@ export async function runDurableTask(
   });
 
   const executor = new RuntimeExecutor(broker, runtime);
-  const { planner, recovery, getActiveStep } = createTaskPlanner({
+  const { planner, recovery, getActiveStep, getUsedTokens } = createTaskPlanner({
     taskId: task.id,
     ownerId,
     goal: task.goal,
@@ -104,13 +104,17 @@ export async function runDurableTask(
     maxCycles: task.maxSteps,
   }).run();
 
-  await updateTaskUsage({
-    taskId: task.id,
-    ownerId,
-    usedSteps: runtime.getState().currentStep,
-    usedTokens: task.usedTokens,
-    usedBudgetCents: task.usedBudgetCents,
-  });
+  let runTokens = getUsedTokens();
+  const persistUsage = () =>
+    updateTaskUsage({
+      taskId: task.id,
+      ownerId,
+      usedSteps: runtime.getState().currentStep,
+      usedTokens: task.usedTokens + runTokens,
+      usedBudgetCents: task.usedBudgetCents,
+    });
+
+  await persistUsage();
 
   if (result.status === "waiting") {
     const pending = getActiveStep();
@@ -158,24 +162,29 @@ export async function runDurableTask(
   // result.status === "completed" — the per-step verifyObservation calls
   // inside AgentLoop only checked each capability's own evidence
   // requirements. A holistic pass against the task's actual goal still
-  // needs to happen once, same as taskRunner.ts does at the end.
+  // needs to happen once, same as before.
   await updateTaskStatus({ taskId: task.id, ownerId, status: "verifying", currentPhase: "Verifying evidence against the goal" });
 
   const finalState = runtime.getState();
   try {
-    const verification = await verifyTaskResult({ modelId: task.modelId, goal: task.goal, evidence: finalState.evidence });
+    const verification = await taskIntelligenceGateway.verifyTaskResult({ modelId: task.modelId, goal: task.goal, evidence: finalState.evidence });
+    runTokens += verification.usedTokens ?? 0;
 
     if (!verification.value.passed) {
+      await persistUsage();
       await updateTaskStatus({ taskId: task.id, ownerId, status: "blocked", currentPhase: "Verification found unmet evidence" });
       await alertOwner({ kind: "failure", taskId: task.id, taskTitle: task.title, detail: "All plan steps ran, but verification found the evidence did not satisfy the goal." });
       return { outcome: "blocked", cycles: result.cycles, message: "Stopped: verification did not pass." };
     }
 
-    const summary = await summarizeTask({ modelId: task.modelId, goal: task.goal, events: finalState.evidence });
+    const summary = await taskIntelligenceGateway.summarizeTask({ modelId: task.modelId, goal: task.goal, events: finalState.evidence });
+    runTokens += summary.usedTokens ?? 0;
+    await persistUsage();
     await updateTaskStatus({ taskId: task.id, ownerId, status: "completed", currentPhase: "Completed and verified" });
     await alertOwner({ kind: "completion", taskId: task.id, taskTitle: task.title, detail: summary.value.summary });
     return { outcome: "completed", cycles: result.cycles, message: summary.value.summary };
   } catch (error) {
+    await persistUsage();
     await updateTaskStatus({ taskId: task.id, ownerId, status: "blocked", currentPhase: "Verification requires attention" });
     return { outcome: "blocked", cycles: result.cycles, message: error instanceof Error ? error.message : "Verification could not run." };
   }
