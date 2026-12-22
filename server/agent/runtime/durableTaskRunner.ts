@@ -1,9 +1,12 @@
 import type { CapabilityBroker } from "../execution";
 import { classifyRisk } from "../policy";
 import {
+  appendExecutionEvent,
   claimTaskForExecution,
+  createCheckpoint,
   createTaskApproval,
   getAgentTaskDetail,
+  replaceAgentPlan,
   updatePlanStepStatus,
   updateTaskStatus,
   updateTaskUsage,
@@ -14,6 +17,7 @@ import { DurableAgentRuntime } from "./durableRuntime";
 import { RuntimeExecutor } from "./executor";
 import { AgentLoop } from "./agentLoop";
 import { createTaskPlanner } from "./taskPlanner";
+import { isToolLoopState, runToolLoop, type ToolLoopState } from "./toolLoop";
 
 export type DurableTaskRunResult = {
   outcome: "completed" | "blocked" | "failed" | "waiting_approval" | "cancelled" | "no_op";
@@ -26,21 +30,23 @@ export type DurableTaskRunResult = {
 // in a future schema change, not invented here.
 const DEFAULT_MAX_RECOVERY_ATTEMPTS = 3;
 
-/**
- * The durable counterpart to taskRunner.ts's runAgentTask. Same
- * eligibility rules, same DB-backed plan, same modelGateway calls via
- * taskPlanner.ts — but execution is driven by the real, checkpointed
- * AgentLoop/DurableAgentRuntime engine instead of an inline loop, so a
- * task can resume from its last checkpoint after a process restart.
- *
- * taskRunner.ts is left in place, untouched, and still has its own
- * passing tests. This function is the new live path; it does not call
- * or depend on taskRunner.ts.
- */
 export type DurableTaskRunOptions = {
   skipClaim?: boolean;
   abortSignal?: AbortSignal;
+  loopMode?: "tool" | "legacy";
 };
+
+function restoreLatestToolLoopState(checkpoints: { stateJson: string }[]): ToolLoopState | null {
+  for (const checkpoint of checkpoints) {
+    try {
+      const parsed = JSON.parse(checkpoint.stateJson) as unknown;
+      if (isToolLoopState(parsed)) return parsed;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 export async function runDurableTask(
   taskId: string,
@@ -69,6 +75,85 @@ export async function runDurableTask(
           : `Task is in status "${task.status}" and is not eligible to run.`,
       };
     }
+  }
+
+  const loopMode = options.loopMode ?? (process.env.AGENT_LOOP_MODE === "legacy" ? "legacy" : "tool");
+  if (loopMode === "tool") {
+    const restoredState = restoreLatestToolLoopState(detail.checkpoints);
+    await updateTaskStatus({
+      taskId: task.id,
+      ownerId,
+      status: "executing",
+      currentPhase: restoredState ? "Resuming tool loop from checkpoint" : "Running autonomous tool loop",
+    });
+
+    const initialPlanSummary = detail.plan.length
+      ? detail.plan.map(step => `${step.sequence}. [${step.status}] ${step.title} (${step.capability})`).join("\n")
+      : undefined;
+
+    const result = await runToolLoop(
+      {
+        taskId: task.id,
+        goal: task.goal,
+        executionTarget: task.executionTarget,
+        modelId: task.modelId,
+        maxSteps: task.maxSteps,
+        maxTokens: task.maxTokens,
+        maxBudgetCents: task.maxBudgetCents,
+        usedSteps: task.usedSteps,
+        usedTokens: task.usedTokens,
+        usedBudgetCents: task.usedBudgetCents,
+        initialPlanSummary,
+        restoredState,
+        abortSignal: options.abortSignal,
+      },
+      {
+        broker,
+        replacePlan: steps =>
+          replaceAgentPlan(
+            task.id,
+            steps.map((step, index) => ({
+              sequence: index + 1,
+              title: step.title,
+              description: step.description,
+              capability: step.capability,
+              expectedEvidence: step.expectedEvidence,
+              risk: step.risk,
+              status: step.status,
+            })),
+          ),
+        persistEvent: event => appendExecutionEvent({ taskId: task.id, ...event }),
+        persistCheckpoint: (sequence, summary, state) =>
+          createCheckpoint({ taskId: task.id, sequence, summary, state }),
+        persistUsage: async ({ usedSteps, usedTokens }) => {
+          await updateTaskUsage({
+            taskId: task.id,
+            ownerId,
+            usedSteps,
+            usedTokens,
+            usedBudgetCents: task.usedBudgetCents,
+          });
+        },
+        createApproval: approval => createTaskApproval({ taskId: task.id, ...approval }),
+        alertOwner: alert =>
+          alertOwner({ kind: alert.kind, taskId: task.id, taskTitle: task.title, detail: alert.detail }),
+      },
+    );
+
+    const statusByOutcome = {
+      completed: "completed",
+      blocked: "blocked",
+      failed: "failed",
+      waiting_approval: "waiting_approval",
+      cancelled: "cancelled",
+    } as const;
+    await updateTaskStatus({
+      taskId: task.id,
+      ownerId,
+      status: statusByOutcome[result.outcome],
+      currentPhase: result.message.slice(0, 120),
+    });
+    return { outcome: result.outcome, cycles: result.cycles, message: result.message };
   }
 
   const runtime = new DurableAgentRuntime(
