@@ -15,6 +15,7 @@ import {
   type AgentPlanStep,
   type AgentTask,
 } from "../drizzle/schema";
+import { ACTIVE_TASK_STATUSES } from "./agent/policy";
 import { ENV } from "./_core/env";
 
 let database: ReturnType<typeof drizzle> | null = null;
@@ -88,6 +89,15 @@ export async function listAgentTasks(ownerId: number) {
   return db.select().from(agentTasks).where(eq(agentTasks.ownerId, ownerId)).orderBy(desc(agentTasks.updatedAt)).limit(50);
 }
 
+export async function listActiveAgentTasks(ownerId: number) {
+  const db = await requireDb();
+  return db
+    .select()
+    .from(agentTasks)
+    .where(and(eq(agentTasks.ownerId, ownerId), inArray(agentTasks.status, [...ACTIVE_TASK_STATUSES])))
+    .orderBy(desc(agentTasks.updatedAt));
+}
+
 export async function getAgentTask(id: string, ownerId: number) {
   const db = await requireDb();
   const rows = await db
@@ -143,7 +153,7 @@ export async function updateTaskStatus(input: {
   usedTokens?: number;
 }) {
   const db = await requireDb();
-  const terminal = ["completed", "blocked", "failed", "cancelled"].includes(input.status);
+  const finished = ["completed", "failed", "cancelled"].includes(input.status);
   await db
     .update(agentTasks)
     .set({
@@ -152,7 +162,7 @@ export async function updateTaskStatus(input: {
       ...(input.modelId ? { modelId: input.modelId } : {}),
       ...(typeof input.usedTokens === "number" ? { usedTokens: input.usedTokens } : {}),
       ...(input.status === "executing" ? { startedAt: new Date() } : {}),
-      ...(terminal ? { completedAt: new Date() } : {}),
+      ...(finished ? { completedAt: new Date() } : {}),
     })
     .where(and(eq(agentTasks.id, input.taskId), eq(agentTasks.ownerId, input.ownerId)));
 }
@@ -227,8 +237,7 @@ export async function requestTaskCancellation(taskId: string, ownerId: number) {
 }
 
 export async function cancelAllActiveTasks(ownerId: number) {
-  const tasks = await listAgentTasks(ownerId);
-  const active = tasks.filter(task => ["planning", "queued", "executing", "waiting_approval", "verifying", "recovering"].includes(task.status));
+  const active = await listActiveAgentTasks(ownerId);
   await Promise.all(active.map(task => requestTaskCancellation(task.id, ownerId)));
   return active.length;
 }
@@ -261,15 +270,75 @@ export async function decideTaskApproval(input: { id: string; taskId: string; ap
     .where(and(eq(agentApprovals.id, input.id), eq(agentApprovals.taskId, input.taskId)));
 }
 
+export async function hasApprovedApprovalForCapability(input: {
+  taskId: string;
+  ownerId: number;
+  capability: string;
+  action: string;
+}): Promise<boolean> {
+  const db = await requireDb();
+  const rows = await db
+    .select({
+      id: agentApprovals.id,
+      action: agentApprovals.action,
+      contextJson: agentApprovals.contextJson,
+    })
+    .from(agentApprovals)
+    .innerJoin(agentTasks, eq(agentApprovals.taskId, agentTasks.id))
+    .where(
+      and(
+        eq(agentApprovals.taskId, input.taskId),
+        eq(agentTasks.ownerId, input.ownerId),
+        eq(agentApprovals.status, "approved"),
+      ),
+    );
+
+  return rows.some(row => {
+    if (row.action !== input.action) return false;
+    try {
+      const ctx = JSON.parse(row.contextJson) as { capability?: unknown };
+      return ctx.capability === input.capability;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export async function canAccessStorageKey(input: {
+  key: string;
+  userId: number;
+  isAdmin: boolean;
+}): Promise<boolean> {
+  if (input.isAdmin) return true;
+  if (input.key.startsWith(`agent-computer/${input.userId}/`)) return true;
+
+  const db = await requireDb();
+  const artifactRows = await db
+    .select({ id: agentArtifacts.id })
+    .from(agentArtifacts)
+    .innerJoin(agentTasks, eq(agentArtifacts.taskId, agentTasks.id))
+    .where(and(eq(agentArtifacts.objectKey, input.key), eq(agentTasks.ownerId, input.userId)))
+    .limit(1);
+  if (artifactRows.length > 0) return true;
+
+  // Browser evidence screenshots are stored at agent-computer/<taskId>/browser-evidence/<file>.
+  const match = input.key.match(/^agent-computer\/([^/]+)\/browser-evidence\//);
+  if (match?.[1]) {
+    const task = await getAgentTask(match[1], input.userId);
+    return Boolean(task);
+  }
+  return false;
+}
+
 export async function listPendingApprovals(ownerId: number) {
   const db = await requireDb();
-  const tasks = await listAgentTasks(ownerId);
-  if (tasks.length === 0) return [];
-  return db
-    .select()
+  const rows = await db
+    .select({ approval: agentApprovals })
     .from(agentApprovals)
-    .where(and(inArray(agentApprovals.taskId, tasks.map(task => task.id)), eq(agentApprovals.status, "pending")))
+    .innerJoin(agentTasks, eq(agentApprovals.taskId, agentTasks.id))
+    .where(and(eq(agentTasks.ownerId, ownerId), eq(agentApprovals.status, "pending")))
     .orderBy(desc(agentApprovals.requestedAt));
+  return rows.map(row => row.approval);
 }
 
 export async function updateTaskUsage(input: {

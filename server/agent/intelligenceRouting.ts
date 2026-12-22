@@ -1,7 +1,7 @@
-import { ModelRegistry } from "./_archive/intelligence/modelRegistry";
-import { AdaptiveModelRouter } from "./_archive/intelligence/adaptiveModelRouter";
-import { AdaptiveIntelligenceGateway } from "./_archive/intelligence/adaptiveIntelligenceGateway";
-import type { ModelProfile } from "./_archive/intelligence/modelProfile";
+import { ModelRegistry } from "./intelligence/modelRegistry";
+import { AdaptiveModelRouter } from "./intelligence/adaptiveModelRouter";
+import { AdaptiveIntelligenceGateway } from "./intelligence/adaptiveIntelligenceGateway";
+import type { ModelProfile } from "./intelligence/modelProfile";
 
 // The model IDs below are real, current Claude models. The cost, latency,
 // and reliability figures are illustrative placeholders — NOT verified

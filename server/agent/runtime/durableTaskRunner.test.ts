@@ -77,6 +77,7 @@ vi.mock("../modelGateway", () => ({
 }));
 
 import { runDurableTask } from "./durableTaskRunner";
+import { updateTaskUsage } from "../../db";
 import type { CapabilityBroker } from "../execution";
 
 function brokerReturning(kind: "observation" | "denied" | "approval_required", outcome: string = "completed") {
@@ -98,6 +99,7 @@ describe("runDurableTask", () => {
     dbState.planStatuses.clear();
     dbState.checkpoints = [];
     dbState.approvals = [];
+    vi.mocked(updateTaskUsage).mockClear();
   });
 
   it("runs a single-step plan through the real AgentLoop to verified completion", async () => {
@@ -108,6 +110,10 @@ describe("runDurableTask", () => {
     // Proves the loop actually persisted checkpoints along the way, not
     // just at the very end.
     expect(dbState.checkpoints.length).toBeGreaterThan(0);
+    // 10 (selectCapabilityArguments) + 5 (interpretObservation) + 8 (verifyTaskResult) + 6 (summarizeTask) = 29
+    expect(vi.mocked(updateTaskUsage)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ taskId: "task-1", ownerId: 1, usedTokens: 29 }),
+    );
   });
 
   it("creates a real agentApprovals row when a capability requires approval", async () => {

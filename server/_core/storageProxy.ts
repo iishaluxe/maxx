@@ -1,11 +1,44 @@
 import type { Express } from "express";
+import * as db from "../db";
 import { ENV } from "./env";
+import { sdk } from "./sdk";
+
+function isSafeStorageKey(key: string): boolean {
+  if (!key || key.startsWith("/") || key.includes("\0")) return false;
+  const segments = key.split("/");
+  return segments.every(segment => segment.length > 0 && segment !== "." && segment !== "..");
+}
 
 export function registerStorageProxy(app: Express) {
   app.get("/manus-storage/*", async (req, res) => {
-    const key = (req.params as Record<string, string>)[0];
-    if (!key) {
-      res.status(400).send("Missing storage key");
+    const rawKey = (req.params as Record<string, string>)[0] ?? "";
+    const key = rawKey.replace(/^\/+/, "");
+    if (!isSafeStorageKey(key)) {
+      res.status(400).send("Invalid storage key");
+      return;
+    }
+
+    let user;
+    try {
+      user = await sdk.authenticateRequest(req);
+    } catch {
+      res.status(401).send("Authentication required");
+      return;
+    }
+
+    try {
+      const allowed = await db.canAccessStorageKey({
+        key,
+        userId: user.id,
+        isAdmin: user.role === "admin",
+      });
+      if (!allowed) {
+        res.status(403).send("Forbidden");
+        return;
+      }
+    } catch (err) {
+      console.error("[StorageProxy] authorization check failed:", err);
+      res.status(500).send("Storage authorization error");
       return;
     }
 

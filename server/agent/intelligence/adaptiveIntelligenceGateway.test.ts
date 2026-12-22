@@ -9,10 +9,12 @@ import type { ModelProfile } from "./modelProfile";
 
 const policies = {
   toolUse: { complexity: 2 as const, risk: "medium" as const, budgetUsd: 2, latencyBudgetMs: 500 },
+  capabilityArguments: { complexity: 2 as const, risk: "medium" as const, budgetUsd: 2, latencyBudgetMs: 500 },
   observation: { complexity: 1 as const, risk: "low" as const },
   verification: { complexity: 2 as const, risk: "medium" as const },
   recovery: { complexity: 3 as const, risk: "high" as const, budgetUsd: 3, latencyBudgetMs: 1000 },
   summary: { complexity: 1 as const, risk: "low" as const },
+  plan: { complexity: 3 as const, risk: "medium" as const },
 };
 
 function profile(): ModelProfile {
@@ -48,6 +50,11 @@ function makeGateway(): AdaptiveIntelligenceGatewayPort {
       modelId: input.modelId ?? "none",
       usedTokens: 10,
     })),
+    selectCapabilityArguments: vi.fn(async input => ({
+      value: { path: "/" },
+      modelId: input.modelId ?? "none",
+      usedTokens: 10,
+    })),
     interpretObservation: vi.fn(async input => ({
       value: { summary: "ok", evidenceSatisfied: true, nextIntent: "continue" as const, reason: "evidence" },
       modelId: input.modelId ?? "none",
@@ -65,6 +72,11 @@ function makeGateway(): AdaptiveIntelligenceGatewayPort {
     })),
     summarizeTask: vi.fn(async input => ({
       value: { summary: "done", outcome: "completed" as const },
+      modelId: input.modelId ?? "none",
+      usedTokens: 10,
+    })),
+    generatePlan: vi.fn(async input => ({
+      plan: { taskSummary: "ok", executionRationale: "safe", steps: [] },
       modelId: input.modelId ?? "none",
       usedTokens: 10,
     })),
@@ -171,5 +183,19 @@ describe("AdaptiveIntelligenceGateway (Phase 34)", () => {
     await adapter.verifyTaskResult(input);
     await adapter.verifyTaskResult(input);
     expect(route.mock.calls[0][0]).toEqual(route.mock.calls[1][0]);
+  });
+
+  it("honors an explicit modelId override without invoking the router", async () => {
+    const { adapter, gateway, router } = makeAdapter();
+    const route = vi.spyOn(router, "route");
+    const result = await adapter.generatePlan({
+      goal: "finish",
+      executionTarget: "cloud_sandbox",
+      modelId: "explicit-override-model",
+      maxSteps: 5,
+    });
+    expect(result.modelId).toBe("explicit-override-model");
+    expect(route).not.toHaveBeenCalled();
+    expect(gateway.generatePlan).toHaveBeenCalledWith(expect.objectContaining({ modelId: "explicit-override-model" }));
   });
 });

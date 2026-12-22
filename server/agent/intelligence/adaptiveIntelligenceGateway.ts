@@ -6,7 +6,7 @@ import {
   selectToolAction,
   summarizeTask,
   verifyTaskResult,
-} from "../../modelGateway";
+} from "../modelGateway";
 import type { AdaptiveModelRouter } from "./adaptiveModelRouter";
 import type { ComplexityTier, IntelligenceDomain, RiskLevel, RoutingDecision, RoutingRequest } from "./routingTypes";
 
@@ -82,75 +82,81 @@ export class AdaptiveIntelligenceGateway {
   }
 
   async selectToolAction(input: Parameters<typeof selectToolAction>[0]): Promise<Awaited<ReturnType<typeof selectToolAction>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "tool-use",
       policy: this.options.policies.toolUse,
       serializedInput: input,
       estimatedOutputTokens: 220,
     });
-    return this.gateway.selectToolAction({ ...input, modelId: routing.modelId });
+    return this.gateway.selectToolAction({ ...input, modelId });
   }
 
   async selectCapabilityArguments(
     input: Parameters<typeof selectCapabilityArguments>[0],
   ): Promise<Awaited<ReturnType<typeof selectCapabilityArguments>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "tool-use",
       policy: this.options.policies.capabilityArguments,
       serializedInput: input,
       estimatedOutputTokens: 220,
     });
-    return this.gateway.selectCapabilityArguments({ ...input, modelId: routing.modelId });
+    return this.gateway.selectCapabilityArguments({ ...input, modelId });
   }
 
   async interpretObservation(input: Parameters<typeof interpretObservation>[0]): Promise<Awaited<ReturnType<typeof interpretObservation>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "verification",
       policy: this.options.policies.observation,
       serializedInput: input,
       estimatedOutputTokens: 180,
     });
-    return this.gateway.interpretObservation({ ...input, modelId: routing.modelId });
+    return this.gateway.interpretObservation({ ...input, modelId });
   }
 
   async verifyTaskResult(input: Parameters<typeof verifyTaskResult>[0]): Promise<Awaited<ReturnType<typeof verifyTaskResult>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "verification",
       policy: this.options.policies.verification,
       serializedInput: input,
       estimatedOutputTokens: 180,
     });
-    return this.gateway.verifyTaskResult({ ...input, modelId: routing.modelId });
+    return this.gateway.verifyTaskResult({ ...input, modelId });
   }
 
   async decideRecovery(input: Parameters<typeof decideRecovery>[0]): Promise<Awaited<ReturnType<typeof decideRecovery>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "verification",
       policy: this.options.policies.recovery,
       serializedInput: input,
       estimatedOutputTokens: 180,
     });
-    return this.gateway.decideRecovery({ ...input, modelId: routing.modelId });
+    return this.gateway.decideRecovery({ ...input, modelId });
   }
 
   async summarizeTask(input: Parameters<typeof summarizeTask>[0]): Promise<Awaited<ReturnType<typeof summarizeTask>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "verification",
       policy: this.options.policies.summary,
       serializedInput: input,
       estimatedOutputTokens: 180,
     });
-    return this.gateway.summarizeTask({ ...input, modelId: routing.modelId });
+    return this.gateway.summarizeTask({ ...input, modelId });
   }
 
   async generatePlan(input: Parameters<typeof generatePlan>[0]): Promise<Awaited<ReturnType<typeof generatePlan>>> {
-    const routing = this.route({
+    const modelId = this.resolveModelId(input.modelId, {
       domain: "planning",
       policy: this.options.policies.plan,
       serializedInput: input,
       estimatedOutputTokens: 900,
     });
-    return this.gateway.generatePlan({ ...input, modelId: routing.modelId });
+    return this.gateway.generatePlan({ ...input, modelId });
+  }
+
+  private resolveModelId(explicitModelId: string | null | undefined, input: RoutedInput): string {
+    const trimmed = explicitModelId?.trim();
+    if (trimmed) return trimmed;
+    return this.route(input).modelId;
   }
 
   private route(input: RoutedInput): RoutingDecision {

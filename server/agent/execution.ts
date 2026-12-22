@@ -53,6 +53,34 @@ export type CapabilityDispatchResult =
   | { kind: "approval_required"; reason: string }
   | { kind: "observation"; observation: CapabilityObservation };
 
+const RAW_SECRET_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(?:sk|rk)-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9_]{30,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+];
+
+function isSecretReferenceValue(value: string): boolean {
+  return value.startsWith("secret://");
+}
+
+export function containsRawSecret(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (typeof value === "string") {
+    if (isSecretReferenceValue(value)) return false;
+    return RAW_SECRET_PATTERNS.some(pattern => pattern.test(value));
+  }
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some(item => containsRawSecret(item, seen));
+  }
+  return Object.values(value as Record<string, unknown>).some(item => containsRawSecret(item, seen));
+}
+
 function assertSecretReferences(references: SecretReference[] | undefined) {
   for (const reference of references ?? []) {
     if (!reference.startsWith("secret://") || reference.length <= "secret://".length) {
@@ -85,11 +113,12 @@ export class CapabilityBroker {
 
   async dispatch(request: CapabilityRequest): Promise<CapabilityDispatchResult> {
     assertSecretReferences(request.secretReferences);
+    const hasRawSecret = containsRawSecret(request.arguments) || containsRawSecret(request.action);
     const decision = evaluateCapabilityPolicy({
       capability: request.capability,
       target: request.target,
       destructive: request.destructive,
-      hasRawSecret: false,
+      hasRawSecret,
     });
     if (!decision.allowed) return { kind: "denied", reason: decision.reason };
     if (decision.requiresApproval && !request.approvalGranted) return { kind: "approval_required", reason: decision.reason };
