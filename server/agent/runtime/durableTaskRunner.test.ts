@@ -18,6 +18,9 @@ vi.mock("../../db", () => ({
       executionTarget: "cloud_sandbox",
       modelId: null,
       maxSteps: 5,
+      maxTokens: 120_000,
+      maxBudgetCents: 500,
+      usedSteps: 0,
       usedTokens: 0,
       usedBudgetCents: 0,
       cancellationRequested: false,
@@ -41,6 +44,7 @@ vi.mock("../../db", () => ({
     approvals: [],
   })),
   appendExecutionEvent: vi.fn(async () => undefined),
+  replaceAgentPlan: vi.fn(async () => undefined),
   createCheckpoint: vi.fn(async (input: { sequence: number; state: unknown }) => {
     dbState.checkpoints.push({ sequence: input.sequence, stateJson: JSON.stringify(input.state) });
   }),
@@ -93,7 +97,7 @@ function brokerReturning(kind: "observation" | "denied" | "approval_required", o
   return { dispatch } as unknown as CapabilityBroker;
 }
 
-describe("runDurableTask", () => {
+describe("runDurableTask (legacy loopMode)", () => {
   beforeEach(() => {
     dbState.taskStatus = "queued";
     dbState.planStatuses.clear();
@@ -103,7 +107,7 @@ describe("runDurableTask", () => {
   });
 
   it("runs a single-step plan through the real AgentLoop to verified completion", async () => {
-    const result = await runDurableTask("task-1", 1, brokerReturning("observation", "completed"));
+    const result = await runDurableTask("task-1", 1, brokerReturning("observation", "completed"), { loopMode: "legacy" });
     expect(result.outcome).toBe("completed");
     expect(dbState.planStatuses.get("step-1")).toBe("complete");
     expect(dbState.taskStatus).toBe("completed");
@@ -117,7 +121,7 @@ describe("runDurableTask", () => {
   });
 
   it("creates a real agentApprovals row when a capability requires approval", async () => {
-    const result = await runDurableTask("task-1", 1, brokerReturning("approval_required"));
+    const result = await runDurableTask("task-1", 1, brokerReturning("approval_required"), { loopMode: "legacy" });
     expect(result.outcome).toBe("waiting_approval");
     expect(dbState.taskStatus).toBe("waiting_approval");
     // This is the specific gap found and fixed: without it, this array
@@ -133,14 +137,14 @@ describe("runDurableTask", () => {
     // time, so this also exercises the retry path repeatedly until the
     // fixed maxRecoveryAttempts budget is exhausted, then resolves
     // cleanly to "failed" rather than throwing.
-    const result = await runDurableTask("task-1", 1, brokerReturning("observation", "failed"));
+    const result = await runDurableTask("task-1", 1, brokerReturning("observation", "failed"), { loopMode: "legacy" });
     expect(["blocked", "failed"]).toContain(result.outcome);
     expect(dbState.planStatuses.get("step-1")).toBe("failed");
   });
 
   it("is a no-op for a task that is not eligible to run", async () => {
     dbState.taskStatus = "completed";
-    const result = await runDurableTask("task-1", 1, brokerReturning("observation"));
+    const result = await runDurableTask("task-1", 1, brokerReturning("observation"), { loopMode: "legacy" });
     expect(result.outcome).toBe("no_op");
   });
 
@@ -153,7 +157,7 @@ describe("runDurableTask", () => {
     // no_op.
     dbState.taskStatus = "executing";
     const broker = brokerReturning("observation");
-    const result = await runDurableTask("task-1", 1, broker);
+    const result = await runDurableTask("task-1", 1, broker, { loopMode: "legacy" });
     expect(result.outcome).toBe("no_op");
     expect(broker.dispatch).not.toHaveBeenCalled();
   });
