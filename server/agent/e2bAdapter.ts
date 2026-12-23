@@ -416,8 +416,35 @@ export type E2BAdapterOptions = {
   getWorkspaceRef?: (taskId: string) => Promise<string | null>;
   setWorkspaceRef?: (taskId: string, sandboxId: string) => Promise<void>;
   clearWorkspaceRef?: (taskId: string) => Promise<void>;
+  resolveSecret?: (secretRef: string) => Promise<string | null>;
   template?: string;
 };
+
+const SECRET_REF_PATTERN = /^secret:\/\/([A-Za-z0-9._-]+)$/;
+const POSIX_ENV_VAR_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
+
+function defaultResolveSecret(secretRef: string): Promise<string | null> {
+  const match = secretRef.match(SECRET_REF_PATTERN);
+  if (!match?.[1]) return Promise.resolve(null);
+  const envKey = `AEGIS_SECRET_${match[1].replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+  return Promise.resolve(process.env[envKey] ?? null);
+}
+
+function redactSecret(text: string, secretValue: string): string {
+  if (!text || secretValue.length < 4) return text;
+  const variants = new Set([
+    secretValue,
+    encodeURIComponent(secretValue),
+    Buffer.from(secretValue, "utf8").toString("base64"),
+  ]);
+  let result = text;
+  for (const variant of Array.from(variants)) {
+    if (variant.length >= 4 && result.includes(variant)) {
+      result = result.replaceAll(variant, "[REDACTED]");
+    }
+  }
+  return result;
+}
 
 export class E2BCloudSandboxAdapter implements ExecutionAdapter {
   readonly id = "e2b-cloud-sandbox";
@@ -490,14 +517,19 @@ export class E2BCloudSandboxAdapter implements ExecutionAdapter {
       }
     }
 
-    const installResult = await sandbox.commands.run(
-      "npm install --no-save --no-audit --no-fund playwright && npx --yes playwright install --with-deps chromium",
-      { timeoutMs: BROWSER_INSTALL_TIMEOUT_MS }
-    );
-    if (installResult.exitCode !== 0) {
-      throw new Error(
-        `Could not install the browser runtime in the sandbox: ${commandOutput(installResult) || `exit code ${installResult.exitCode}`}`
+    const prebakedCheck = await sandbox.commands
+      .run('test "$AEGIS_PREBAKED_PLAYWRIGHT" = "1" && echo prebaked', { timeoutMs: 10_000 })
+      .catch(() => ({ stdout: "", stderr: "", exitCode: 1 }));
+    if (prebakedCheck.stdout.trim() !== "prebaked") {
+      const installResult = await sandbox.commands.run(
+        "npm install --no-save --no-audit --no-fund playwright && npx --yes playwright install --with-deps chromium",
+        { timeoutMs: BROWSER_INSTALL_TIMEOUT_MS }
       );
+      if (installResult.exitCode !== 0) {
+        throw new Error(
+          `Could not install the browser runtime in the sandbox: ${commandOutput(installResult) || `exit code ${installResult.exitCode}`}`
+        );
+      }
     }
 
     await sandbox.files.write(BROWSER_SERVER_SCRIPT_PATH, BROWSER_SERVER_SCRIPT);
@@ -807,8 +839,44 @@ export class E2BCloudSandboxAdapter implements ExecutionAdapter {
           ];
           break;
         }
-        case "secret.inject":
-          throw new Error(`${request.capability} is not yet implemented by the E2B adapter.`);
+        case "secret.inject": {
+          const secretRef = requireString(request.arguments, "secretRef").trim();
+          const envVar = requireString(request.arguments, "envVar").trim();
+          const command = requireString(request.arguments, "command");
+          if (!SECRET_REF_PATTERN.test(secretRef)) {
+            throw new Error("secretRef must match secret://<name> format (never pass raw secrets).");
+          }
+          if (!POSIX_ENV_VAR_PATTERN.test(envVar)) {
+            throw new Error("envVar must be a valid uppercase POSIX environment variable name.");
+          }
+          const resolver = this.options.resolveSecret ?? defaultResolveSecret;
+          const secretValue = await resolver(secretRef);
+          if (!secretValue) {
+            throw new Error(`Secret reference "${secretRef}" is not configured.`);
+          }
+          const result = await sandbox.commands.run(command, {
+            timeoutMs: 120_000,
+            envs: { [envVar]: secretValue },
+          });
+          const safeOutput = redactSecret(
+            commandOutput(result) || `Command finished with exit code ${result.exitCode}.`,
+            secretValue,
+          );
+          evidence = [
+            ...evidence,
+            { kind: "secret_ref", value: secretRef },
+            { kind: "env_var", value: envVar },
+            { kind: "exit_code", value: String(result.exitCode) },
+          ];
+          return {
+            outcome: result.exitCode === 0 ? "completed" : "failed",
+            output: safeOutput,
+            evidence,
+            adapterId: this.id,
+            startedAt,
+            completedAt: new Date(),
+          };
+        }
         default:
           throw new Error(`Unsupported capability ${request.capability}.`);
       }

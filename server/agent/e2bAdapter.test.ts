@@ -791,3 +791,68 @@ describe("E2BCloudSandboxAdapter process.stop & artifact.pack", () => {
     expect(obs.evidence.some(item => item.kind === "checksum" && item.value.length === 64)).toBe(true);
   });
 });
+
+describe("E2BCloudSandboxAdapter secret.inject & pre-baked template", () => {
+  it("rejects raw values or invalid envVar names in secret.inject", async () => {
+    const adapter = new E2BCloudSandboxAdapter();
+    const badRef = await adapter.execute({
+      taskId: "task-sec-bad",
+      capability: "secret.inject",
+      target: "cloud_sandbox",
+      action: "Inject secret",
+      arguments: { secretRef: "not-a-ref", envVar: "MY_TOKEN", command: "env" },
+    });
+    expect(badRef.outcome).toBe("failed");
+    expect(badRef.output).toContain("secret://<name>");
+
+    const badEnv = await adapter.execute({
+      taskId: "task-sec-env",
+      capability: "secret.inject",
+      target: "cloud_sandbox",
+      action: "Inject secret",
+      arguments: { secretRef: "secret://api-key", envVar: "bad-name", command: "env" },
+    });
+    expect(badEnv.outcome).toBe("failed");
+    expect(badEnv.output).toContain("POSIX");
+  });
+
+  it("injects resolved secret via command envs and redacts raw, URL-encoded, and base64 leaks from output", async () => {
+    const secretVal = "super-secret-value-9876";
+    state.commandResponder = () => ({
+      stdout: `raw=${secretVal} b64=${Buffer.from(secretVal).toString("base64")}`,
+      stderr: "",
+      exitCode: 0,
+    });
+    const adapter = new E2BCloudSandboxAdapter({
+      resolveSecret: async ref => (ref === "secret://demo-token" ? secretVal : null),
+    });
+
+    const obs = await adapter.execute({
+      taskId: "task-sec-ok",
+      capability: "secret.inject",
+      target: "cloud_sandbox",
+      action: "Call API",
+      arguments: { secretRef: "secret://demo-token", envVar: "DEMO_TOKEN", command: "curl https://example.com" },
+    });
+    expect(obs.outcome).toBe("completed");
+    expect(obs.output).not.toContain(secretVal);
+    expect(obs.output).not.toContain(Buffer.from(secretVal).toString("base64"));
+    expect(obs.output).toContain("[REDACTED]");
+    expect((state.commandCalls[0]?.opts as { envs?: Record<string, string> })?.envs).toEqual({
+      DEMO_TOKEN: secretVal,
+    });
+  });
+
+  it("skips Playwright install when sandbox reports AEGIS_PREBAKED_PLAYWRIGHT=1", async () => {
+    state.commandResponder = command => {
+      if (command.includes("AEGIS_PREBAKED_PLAYWRIGHT")) {
+        return { stdout: "prebaked\n", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+    const adapter = new E2BCloudSandboxAdapter();
+    const obs = await adapter.execute(baseRequest({ taskId: "task-prebaked" }));
+    expect(obs.outcome).toBe("completed");
+    expect(state.commandCalls.some(c => c.command.includes("playwright install"))).toBe(false);
+  });
+});

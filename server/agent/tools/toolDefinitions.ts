@@ -110,6 +110,25 @@ const capabilityToolSchemas = {
       additionalProperties: false,
     },
   },
+  secret_inject: {
+    capability: "secret.inject" as CapabilityName,
+    description: "Inject an approved secret:// reference into a single sandbox command's environment without ever exposing the raw value (critical risk, approval-gated).",
+    schema: z.object({
+      secretRef: z.string().regex(/^secret:\/\/[A-Za-z0-9._-]+$/, "Must be a valid secret://<name> reference."),
+      envVar: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, "Must be a valid uppercase POSIX env var name."),
+      command: z.string().min(1),
+    }),
+    jsonSchema: {
+      type: "object",
+      properties: {
+        secretRef: { type: "string", description: "Secret reference in secret://<name> format." },
+        envVar: { type: "string", description: "Target environment variable name inside the sandbox command." },
+        command: { type: "string", description: "Single command to run with the injected env var." },
+      },
+      required: ["secretRef", "envVar", "command"],
+      additionalProperties: false,
+    },
+  },
   browser_navigate: {
     capability: "browser.navigate" as CapabilityName,
     description: "Navigate the persistent per-task browser to an http/https URL and capture excerpt + screenshot evidence.",
