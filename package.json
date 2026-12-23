@@ -13,6 +13,8 @@
     "check": "tsc --noEmit",
     "format": "prettier --write .",
     "test": "vitest run",
+    "e2b:build": "tsx e2b/build.ts",
+    "eval:live": "tsx server/agent/evals/runLive.ts",
     "db:push": "drizzle-kit generate && drizzle-kit migrate"
   },
   "dependencies": {
